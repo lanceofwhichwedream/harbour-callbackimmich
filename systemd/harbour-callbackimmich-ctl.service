@@ -1,0 +1,9 @@
+[Unit]
+Description=Callback Immich On-Demand UI Control Helper
+Requires=harbour-callbackimmich-ctl.socket
+
+[Service]
+Type=simple
+Environment=GOMEMLIMIT=16MiB
+Environment=GOGC=50
+ExecStart=/usr/bin/callback-immich ctl --idle 90s

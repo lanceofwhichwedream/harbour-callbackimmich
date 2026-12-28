@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Callback Immich
+Comment=Lightweight native Immich photo backup for Callback 8020
+Icon=harbour-callbackimmich
+Exec=sailfish-qml harbour-callbackimmich
+
+[X-Sailjail]
+Permissions=Internet
+OrganizationName=org.callback
+ApplicationName=CallbackImmich

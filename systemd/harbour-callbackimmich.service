@@ -1,0 +1,14 @@
+[Unit]
+Description=Callback Immich Lightweight Background Photo Backup Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=GOMEMLIMIT=32MiB
+Environment=GOGC=50
+ExecStart=/usr/bin/callback-immich daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

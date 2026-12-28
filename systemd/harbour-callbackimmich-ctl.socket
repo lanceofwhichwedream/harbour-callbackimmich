@@ -1,0 +1,9 @@
+[Unit]
+Description=Callback Immich Local UI Control Socket
+
+[Socket]
+ListenStream=127.0.0.1:18084
+Accept=no
+
+[Install]
+WantedBy=sockets.target
