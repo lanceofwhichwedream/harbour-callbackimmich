@@ -213,16 +213,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":                   true,
-			"server_url":           cfg.ServerURL,
-			"api_key_set":          cfg.APIKey != "",
-			"api_key_masked":       maskKey(cfg.APIKey),
-			"directories":          cfg.Directories,
-			"wifi_only":            cfg.WiFiOnly,
-			"charging_only":        cfg.ChargingOnly,
-			"min_battery":          cfg.MinBattery,
+			"ok":                    true,
+			"server_url":            cfg.ServerURL,
+			"api_key_set":           cfg.APIKey != "",
+			"api_key_masked":        maskKey(cfg.APIKey),
+			"directories":           cfg.Directories,
+			"wifi_only":             cfg.WiFiOnly,
+			"charging_only":         cfg.ChargingOnly,
+			"min_battery":           cfg.MinBattery,
 			"scan_interval_minutes": cfg.ScanIntervalMinutes,
-			"insecure_skip_verify": cfg.InsecureSkipVerify,
+			"insecure_skip_verify":  cfg.InsecureSkipVerify,
 		})
 
 	case http.MethodPost:
