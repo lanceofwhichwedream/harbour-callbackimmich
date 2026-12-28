@@ -1,6 +1,6 @@
 module github.com/lanceofwhichwedream/harbour-callbackimmich
 
-go 1.23.6
+go 1.21
 
 require (
 	github.com/fsnotify/fsnotify v1.7.0
