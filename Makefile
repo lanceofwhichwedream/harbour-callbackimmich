@@ -1,4 +1,4 @@
-VERSION ?= 1.0.0
+VERSION ?= 1.0.1
 GO ?= go
 
 .PHONY: all test build-arm64 rpm clean

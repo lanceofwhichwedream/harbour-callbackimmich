@@ -114,6 +114,30 @@ Page {
                 inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
             }
 
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "Paste API Key"
+                onClicked: {
+                    var clip = Clipboard.text ? Clipboard.text.trim() : ""
+                    if (clip.length > 0) {
+                        keyField.text = clip
+                        feedbackError = false
+                        feedbackText = "Pasted API key from clipboard (" + clip.length + " chars)."
+                    } else {
+                        keyField.forceActiveFocus()
+                        keyField.paste()
+                        if (keyField.text.trim().length > 0) {
+                            keyField.text = keyField.text.trim()
+                            feedbackError = false
+                            feedbackText = "Pasted API key from clipboard."
+                        } else {
+                            feedbackError = true
+                            feedbackText = "Clipboard is empty."
+                        }
+                    }
+                }
+            }
+
             TextSwitch {
                 id: showKeySwitch
                 text: "Show API key"
