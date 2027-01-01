@@ -1,5 +1,5 @@
 Name:           harbour-callbackimmich
-Version:        1.0.1
+Version:        1.0.2
 Release:        1
 Summary:        Lightweight native Immich photo backup daemon and Sailfish OS UI
 License:        MIT
