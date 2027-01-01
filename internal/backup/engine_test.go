@@ -211,6 +211,13 @@ func TestEngineFutureMtimeUploadedAndRecentDeferred(t *testing.T) {
 	if err := os.WriteFile(recentFile, []byte("recent-data"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a file written slightly after scan start (small negative age).
+	inProgressFile := filepath.Join(photos, "inprogress.jpg")
+	if err := os.WriteFile(inProgressFile, []byte("partial-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	justAhead := time.Now().Add(1 * time.Second)
+	_ = os.Chtimes(inProgressFile, justAhead, justAhead)
 
 	cfgPath := filepath.Join(dir, "config.json")
 	if err := config.Save(cfgPath, config.Config{

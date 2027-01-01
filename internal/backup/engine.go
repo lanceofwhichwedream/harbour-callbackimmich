@@ -402,7 +402,6 @@ func (e *Engine) runOnce(ctx context.Context, force bool) (hasRecent bool) {
 
 	var candidates []candidate
 	seenPaths := make(map[string]bool)
-	now := time.Now()
 	for _, dir := range cfg.Directories {
 		info, err := os.Stat(dir)
 		if err != nil || !info.IsDir() {
@@ -434,10 +433,11 @@ func (e *Engine) runOnce(ctx context.Context, force bool) (hasRecent bool) {
 			if err != nil || fi.Size() <= 0 {
 				return nil
 			}
-			// Skip files still being written (modified within last 5s) unless forced.
-			// Negative age (future mtime due to clock skew) is not treated as recently written.
-			age := now.Sub(fi.ModTime())
-			if !force && age >= 0 && age < 5*time.Second {
+			// Skip files still being written (modified within last 5s, including writes
+			// timestamped slightly after scan start) unless forced. Files with mtime far
+			// in the future (clock skew) are not permanently skipped.
+			age := time.Since(fi.ModTime())
+			if !force && age > -5*time.Second && age < 5*time.Second {
 				hasRecent = true
 				return nil
 			}
