@@ -36,6 +36,7 @@ Page {
             saving = false
             if (code === 200 && data && data.ok) {
                 feedbackText = "Saved " + selected.length + " folder(s)."
+                loadDirs()
                 app.refreshStatus()
             } else {
                 feedbackText = (data && data.error) ? data.error : "Save failed"
@@ -82,8 +83,9 @@ Page {
                 delegate: TextSwitch {
                     text: model.label
                     description: model.path + (model.exists ? "" : " (not created yet)")
+                    automaticCheck: false
                     checked: model.selected
-                    onClicked: dirModel.setProperty(index, "selected", checked)
+                    onClicked: dirModel.setProperty(index, "selected", !model.selected)
                 }
             }
 

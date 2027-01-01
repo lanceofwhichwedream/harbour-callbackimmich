@@ -49,12 +49,13 @@ type Engine struct {
 	statePath string
 	sockPath  string
 
-	mu     sync.RWMutex
-	cfg    config.Config
-	store  *state.Store
-	status Status
+	mu        sync.RWMutex
+	cfg       config.Config
+	store     *state.Store
+	status    Status
+	syncForce bool
 
-	syncCh   chan bool // true = force (ignore Wi-Fi/charging gate only if requested; false = normal)
+	syncCh   chan struct{}
 	reloadCh chan struct{}
 	gateFn   func() sysgate.Status
 }
@@ -83,8 +84,8 @@ func NewEngine(cfgPath, stateDir, sockPath string) (*Engine, error) {
 			PID:       os.Getpid(),
 			UpdatedAt: time.Now(),
 		},
-		syncCh:   make(chan bool, 2),
-		reloadCh: make(chan struct{}, 2),
+		syncCh:   make(chan struct{}, 1),
+		reloadCh: make(chan struct{}, 1),
 		gateFn:   sysgate.Query,
 	}
 	return e, nil
@@ -105,10 +106,23 @@ func (e *Engine) updateStatus(fn func(*Status)) {
 }
 
 func (e *Engine) TriggerSync(force bool) {
+	if force {
+		e.mu.Lock()
+		e.syncForce = true
+		e.mu.Unlock()
+	}
 	select {
-	case e.syncCh <- force:
+	case e.syncCh <- struct{}{}:
 	default:
 	}
+}
+
+func (e *Engine) takeSyncForce() bool {
+	e.mu.Lock()
+	force := e.syncForce
+	e.syncForce = false
+	e.mu.Unlock()
+	return force
 }
 
 func (e *Engine) TriggerReload() {
@@ -165,6 +179,21 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	var debounce *time.Timer
 	var debounceC <-chan time.Time
+	scheduleDebounce := func(d time.Duration) {
+		if debounce == nil {
+			debounce = time.NewTimer(d)
+			debounceC = debounce.C
+			return
+		}
+		if !debounce.Stop() {
+			select {
+			case <-debounce.C:
+			default:
+			}
+		}
+		debounce.Reset(d)
+		debounceC = debounce.C
+	}
 
 	for {
 		select {
@@ -184,14 +213,9 @@ func (e *Engine) Run(ctx context.Context) error {
 					continue
 				}
 				if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
-					_ = watcher.Add(ev.Name)
+					addWatchTree(watcher, ev.Name)
 				}
-				if debounce == nil {
-					debounce = time.NewTimer(6 * time.Second)
-					debounceC = debounce.C
-				} else {
-					debounce.Reset(6 * time.Second)
-				}
+				scheduleDebounce(6 * time.Second)
 			}
 
 		case err, ok := <-watcher.Errors:
@@ -202,25 +226,52 @@ func (e *Engine) Run(ctx context.Context) error {
 		case <-debounceC:
 			debounceC = nil
 			debounce = nil
-			e.RunOnce(ctx, false)
+			if e.runOnce(ctx, false) {
+				scheduleDebounce(6 * time.Second)
+			}
 
 		case <-ticker.C:
-			e.RunOnce(ctx, false)
+			if e.runOnce(ctx, false) {
+				scheduleDebounce(6 * time.Second)
+			}
 
-		case force := <-e.syncCh:
-			e.RunOnce(ctx, force)
+		case <-e.syncCh:
+			force := e.takeSyncForce()
+			if e.runOnce(ctx, force) {
+				scheduleDebounce(6 * time.Second)
+			}
 
 		case <-e.reloadCh:
-			if cfg, err := config.Load(e.cfgPath); err == nil {
-				e.mu.Lock()
-				e.cfg = cfg
-				e.mu.Unlock()
-				ticker.Reset(time.Duration(cfg.ScanIntervalMinutes) * time.Minute)
-				e.syncWatches(watcher)
-				e.TriggerSync(false)
+			cfg, err := config.Load(e.cfgPath)
+			if err != nil {
+				log.Printf("reload config error: %v", err)
+				continue
 			}
+			e.mu.Lock()
+			e.cfg = cfg
+			e.mu.Unlock()
+			iv := time.Duration(cfg.ScanIntervalMinutes) * time.Minute
+			if iv < 5*time.Minute {
+				iv = 5 * time.Minute
+			}
+			ticker.Reset(iv)
+			e.syncWatches(watcher)
+			e.TriggerSync(false)
 		}
 	}
+}
+
+func addWatchTree(w *fsnotify.Watcher, root string) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if p != root && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		_ = w.Add(p)
+		return nil
+	})
 }
 
 func (e *Engine) syncWatches(w *fsnotify.Watcher) {
@@ -236,20 +287,15 @@ func (e *Engine) syncWatches(w *fsnotify.Watcher) {
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || !d.IsDir() {
-				return nil
-			}
-			if p != root && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
-			}
-			_ = w.Add(p)
-			return nil
-		})
+		addWatchTree(w, root)
 	}
 }
 
 func (e *Engine) RunOnce(ctx context.Context, force bool) {
+	e.runOnce(ctx, force)
+}
+
+func (e *Engine) runOnce(ctx context.Context, force bool) (hasRecent bool) {
 	e.mu.RLock()
 	cfg := e.cfg
 	e.mu.RUnlock()
@@ -322,6 +368,7 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 	})
 
 	client := immich.NewClient(cfg.ServerURL, cfg.APIKey, cfg.InsecureSkipVerify)
+	defer client.Close()
 
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	ver, err := client.ServerVersion(reqCtx)
@@ -354,7 +401,7 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 	}
 
 	var candidates []candidate
-	now := time.Now()
+	seenPaths := make(map[string]bool)
 	for _, dir := range cfg.Directories {
 		info, err := os.Stat(dir)
 		if err != nil || !info.IsDir() {
@@ -373,6 +420,11 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 			if isIgnoredPath(p) {
 				return nil
 			}
+			cleanPath := filepath.Clean(p)
+			if seenPaths[cleanPath] {
+				return nil
+			}
+			seenPaths[cleanPath] = true
 			ext := strings.ToLower(filepath.Ext(d.Name()))
 			if !exts[ext] {
 				return nil
@@ -381,12 +433,16 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 			if err != nil || fi.Size() <= 0 {
 				return nil
 			}
-			// Skip files still being written (modified within last 5s) unless forced.
-			if !force && now.Sub(fi.ModTime()) < 5*time.Second {
+			// Skip files still being written (modified within last 5s, including writes
+			// timestamped slightly after scan start) unless forced. Files with mtime far
+			// in the future (clock skew) are not permanently skipped.
+			age := time.Since(fi.ModTime())
+			if !force && age > -5*time.Second && age < 5*time.Second {
+				hasRecent = true
 				return nil
 			}
 			mtimeNs := fi.ModTime().UnixNano()
-			if prev, ok := e.store.Get(p); ok {
+			if prev, ok := e.store.Get(cleanPath); ok {
 				if prev.Size == fi.Size() && prev.ModTimeUnixNs == mtimeNs {
 					if prev.Status == state.StatusUploaded || prev.Status == state.StatusDuplicate {
 						return nil
@@ -397,12 +453,16 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 				}
 			}
 			candidates = append(candidates, candidate{
-				path:    p,
+				path:    cleanPath,
 				size:    fi.Size(),
 				mtimeNs: mtimeNs,
 			})
 			return nil
 		})
+	}
+
+	if ctx.Err() != nil {
+		return false
 	}
 
 	if len(candidates) == 0 {
@@ -415,7 +475,7 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 			s.CurrentFile = ""
 			s.LastSyncAt = time.Now()
 		})
-		return
+		return hasRecent
 	}
 
 	e.updateStatus(func(s *Status) {
@@ -442,6 +502,10 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 		valid = append(valid, c)
 	}
 
+	if ctx.Err() != nil {
+		return false
+	}
+
 	// Deduplicate against Immich server in batches of 100 via POST /api/assets/bulk-upload-check.
 	toUpload := make([]candidate, 0, len(valid))
 	for start := 0; start < len(valid); start += 100 {
@@ -464,6 +528,9 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 		results, err := client.BulkUploadCheck(chkCtx, items)
 		chkCancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			// Fall back to uploading directly with x-immich-checksum header.
 			toUpload = append(toUpload, batch...)
 			continue
@@ -485,17 +552,41 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 					Status:        state.StatusDuplicate,
 					UploadedAt:    time.Now(),
 				})
+			} else if r.Action == "reject" {
+				reason := r.Reason
+				if reason == "" {
+					reason = "unknown reason"
+				}
+				e.store.Put(state.Entry{
+					Path:          c.path,
+					Size:          c.size,
+					ModTimeUnixNs: c.mtimeNs,
+					SHA1Hex:       c.sha1Hex,
+					Status:        state.StatusFailed,
+					LastError:     "rejected by server: " + reason,
+				})
 			} else if r.Action == "accept" {
 				toUpload = append(toUpload, c)
 			}
 		}
-		for id, c := range byID {
+		for i, c := range batch {
+			id := fmt.Sprintf("%d", start+i)
 			if !seen[id] {
 				toUpload = append(toUpload, c)
 			}
 		}
 	}
 	_ = e.store.Save()
+	backed, failed = e.store.Counts()
+	e.updateStatus(func(s *Status) {
+		s.BackedUp = backed
+		s.Failed = failed
+		s.Pending = len(toUpload)
+	})
+
+	if ctx.Err() != nil {
+		return false
+	}
 
 	uploadedNow := 0
 	for i, c := range toUpload {
@@ -510,13 +601,16 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 				e.updateStatus(func(s *Status) {
 					s.State = "paused"
 					s.PauseReason = "Conditions changed mid-sync"
+					s.WiFiConnected = g.WiFiConnected
+					s.Charging = g.Charging
+					s.BatteryLevel = g.BatteryLevel
 					s.BackedUp = backed
 					s.Failed = failed
 					s.Pending = len(toUpload) - i
 					s.CurrentFile = ""
 				})
 				_ = e.store.Save()
-				return
+				return false
 			}
 		}
 
@@ -529,6 +623,11 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 		res, err := client.UploadAsset(upCtx, c.path, c.sha1Hex, ver)
 		upCancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				// Parent context cancelled (e.g. daemon shutdown): leave file pending for next run.
+				_ = e.store.Save()
+				return false
+			}
 			e.store.Put(state.Entry{
 				Path:          c.path,
 				Size:          c.size,
@@ -566,6 +665,10 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 		_ = e.store.Save()
 	}
 
+	if ctx.Err() != nil {
+		return false
+	}
+
 	backed, failed = e.store.Counts()
 	e.updateStatus(func(s *Status) {
 		s.State = "idle"
@@ -576,6 +679,7 @@ func (e *Engine) RunOnce(ctx context.Context, force bool) {
 		s.LastSyncAt = time.Now()
 	})
 	debug.FreeOSMemory()
+	return hasRecent
 }
 
 func (e *Engine) startUnixAPI() (*http.Server, error) {

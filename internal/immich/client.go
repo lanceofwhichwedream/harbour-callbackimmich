@@ -83,6 +83,12 @@ func NewClient(serverURL, apiKey string, insecureSkipVerify bool) *Client {
 	}
 }
 
+func (c *Client) Close() {
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
@@ -233,8 +239,10 @@ func (c *Client) UploadAsset(ctx context.Context, filePath string, sha1Hex strin
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	contentType := mw.FormDataContentType()
+	done := make(chan struct{})
 
 	go func() {
+		defer close(done)
 		var writeErr error
 		defer func() {
 			if closeErr := mw.Close(); closeErr != nil && writeErr == nil {
@@ -276,10 +284,14 @@ func (c *Client) UploadAsset(ctx context.Context, filePath string, sha1Hex strin
 			return
 		}
 	}()
+	// Ensure the reader pipe is closed and the writer goroutine exits before f.Close() runs.
+	defer func() {
+		_ = pr.Close()
+		<-done
+	}()
 
 	req, err := c.newRequest(ctx, http.MethodPost, "/assets", pr)
 	if err != nil {
-		_ = pr.Close()
 		return result, err
 	}
 	req.Header.Set("Content-Type", contentType)
