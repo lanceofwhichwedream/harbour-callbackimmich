@@ -100,4 +100,8 @@ func runSyncOnce(args []string) {
 	st := eng.Snapshot()
 	fmt.Printf("state=%s backed_up=%d failed=%d uploaded_this_run=%d err=%q\n",
 		st.State, st.BackedUp, st.Failed, st.UploadedThis, st.LastError)
+	if ctx.Err() != nil {
+		fmt.Fprintf(os.Stderr, "sync interrupted: %v\n", ctx.Err())
+		os.Exit(1)
+	}
 }
