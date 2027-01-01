@@ -28,6 +28,7 @@ type Entry struct {
 
 type Store struct {
 	mu      sync.RWMutex
+	saveMu  sync.Mutex
 	path    string
 	entries map[string]Entry
 }
@@ -97,6 +98,9 @@ func (s *Store) Counts() (backedUp, failed int) {
 }
 
 func (s *Store) Save() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.RLock()
 	list := make([]Entry, 0, len(s.entries))
 	for _, e := range s.entries {
@@ -104,16 +108,39 @@ func (s *Store) Save() error {
 	}
 	s.mu.RUnlock()
 
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	data, err := json.Marshal(list)
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

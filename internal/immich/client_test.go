@@ -109,3 +109,30 @@ func TestClientV3AndV2UploadAndDedup(t *testing.T) {
 		t.Fatalf("v2 upload should include deviceId: err=%v sawDeviceID=%v", err, sawDeviceID)
 	}
 }
+
+func TestUploadAssetEarlyRejectAndCancelNoRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reject immediately without reading request body.
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	// Create a 512 KB file so the multipart writer goroutine blocks on io.Pipe.
+	tmp := filepath.Join(t.TempDir(), "big.jpg")
+	if err := os.WriteFile(tmp, make([]byte, 512*1024), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClient(srv.URL, "bad-key", false)
+	defer client.Close()
+
+	if _, err := client.UploadAsset(context.Background(), tmp, "deadbeef", ServerVersion{Major: 3}); err == nil {
+		t.Fatal("expected error on 401 early reject")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.UploadAsset(ctx, tmp, "deadbeef", ServerVersion{Major: 3}); err == nil {
+		t.Fatal("expected error on canceled context")
+	}
+}

@@ -94,7 +94,8 @@ func Load(path string) (Config, error) {
 
 func Save(path string, cfg Config) error {
 	cfg.Normalize()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
@@ -102,11 +103,33 @@ func Save(path string, cfg Config) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (c *Config) Normalize() {
@@ -132,7 +155,9 @@ func (c *Config) Normalize() {
 		if d == "" {
 			continue
 		}
-		if strings.HasPrefix(d, "~/") && home != "" {
+		if d == "~" && home != "" {
+			d = home
+		} else if strings.HasPrefix(d, "~/") && home != "" {
 			d = filepath.Join(home, d[2:])
 		}
 		d = filepath.Clean(d)

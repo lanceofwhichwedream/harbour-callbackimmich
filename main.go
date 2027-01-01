@@ -94,7 +94,9 @@ func runSyncOnce(args []string) {
 	if err != nil {
 		log.Fatalf("init: %v", err)
 	}
-	eng.RunOnce(context.Background(), *force)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	eng.RunOnce(ctx, *force)
 	st := eng.Snapshot()
 	fmt.Printf("state=%s backed_up=%d failed=%d uploaded_this_run=%d err=%q\n",
 		st.State, st.BackedUp, st.Failed, st.UploadedThis, st.LastError)

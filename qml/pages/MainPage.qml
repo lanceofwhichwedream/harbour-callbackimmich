@@ -107,8 +107,14 @@ Page {
                     text: "Sync Now"
                     enabled: !page.busy && app.serviceActive && app.configured
                     onClicked: {
-                        bannerText = "Sync triggered"
-                        app.triggerSync(true)
+                        bannerText = ""
+                        app.triggerSync(true, function(code, data) {
+                            if (code === 200 && data && data.ok) {
+                                bannerText = "Sync triggered"
+                            } else {
+                                bannerText = (data && data.error) ? data.error : "Failed to trigger sync"
+                            }
+                        })
                     }
                 }
             }
@@ -116,9 +122,10 @@ Page {
             TextSwitch {
                 text: "Start automatically on boot"
                 description: "Run lightweight background backup daemon after reboot"
+                automaticCheck: false
                 checked: app.serviceEnabled
                 enabled: !page.busy
-                onClicked: callService(checked ? "enable" : "disable")
+                onClicked: callService(app.serviceEnabled ? "disable" : "enable")
             }
 
             Label {
@@ -169,8 +176,13 @@ Page {
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: "Retry Failed (" + app.failedCount + ")"
                 onClicked: {
-                    app.apiRequest("POST", "/retry-failed", {}, function() {
-                        bannerText = "Retrying failed uploads"
+                    bannerText = ""
+                    app.apiRequest("POST", "/retry-failed", {}, function(code, data) {
+                        if (code === 200 && data && data.ok) {
+                            bannerText = "Retrying failed uploads"
+                        } else {
+                            bannerText = (data && data.error) ? data.error : "Failed to retry uploads"
+                        }
                         app.refreshStatus()
                     })
                 }

@@ -26,6 +26,7 @@ ApplicationWindow {
     property bool wifiConnected: false
     property bool charging: false
     property int batteryLevel: 100
+    property bool statusInFlight: false
 
     initialPage: Component { MainPage {} }
     cover: Component { CoverPage {} }
@@ -48,7 +49,10 @@ ApplicationWindow {
     }
 
     function refreshStatus() {
+        if (statusInFlight) return
+        statusInFlight = true
         apiRequest("GET", "/status", null, function(code, data) {
+            statusInFlight = false
             if (code !== 200 || !data) return
             serviceActive = !!data.service_active
             serviceEnabled = !!data.service_enabled
@@ -73,9 +77,10 @@ ApplicationWindow {
         })
     }
 
-    function triggerSync(force) {
+    function triggerSync(force, callback) {
         var q = force ? "?force=1" : ""
-        apiRequest("POST", "/sync" + q, {}, function() {
+        apiRequest("POST", "/sync" + q, {}, function(code, data) {
+            if (callback) callback(code, data)
             refreshStatus()
         })
     }

@@ -156,13 +156,13 @@ Page {
 
                 Button {
                     text: testing ? "Testing…" : "Test"
-                    enabled: !testing && !saving
+                    enabled: !loading && !testing && !saving
                     onClicked: testConnection()
                 }
 
                 Button {
                     text: saving ? "Saving…" : "Save"
-                    enabled: !saving && !testing
+                    enabled: !loading && !saving && !testing
                     onClicked: saveConfig()
                 }
             }

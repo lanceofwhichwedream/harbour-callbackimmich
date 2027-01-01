@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -30,9 +32,11 @@ type Server struct {
 	sockPath  string
 	idleAfter time.Duration
 
-	mu       sync.Mutex
-	lastHit  time.Time
-	httpUnix *http.Client
+	mu             sync.Mutex
+	cfgMu          sync.Mutex
+	lastHit        time.Time
+	httpUnix       *http.Client
+	serviceCheckFn func(subcmd, unit string) bool
 }
 
 func NewServer(cfgPath, stateDir, sockPath string, idleAfter time.Duration) *Server {
@@ -50,6 +54,7 @@ func NewServer(cfgPath, stateDir, sockPath string, idleAfter time.Duration) *Ser
 				},
 			},
 		},
+		serviceCheckFn: systemctlCheck,
 	}
 }
 
@@ -75,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.touch()
+		defer s.touch()
 		w.Header().Set("Content-Type", "application/json")
 		mux.ServeHTTP(w, r)
 	})
@@ -130,13 +136,25 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 }
 
 func listenOrActivated(addr string) (net.Listener, error) {
-	if os.Getenv("LISTEN_FDS") != "" {
-		f := os.NewFile(3, "systemd-socket")
-		if f != nil {
-			ln, err := net.FileListener(f)
-			_ = f.Close()
-			if err == nil {
-				return ln, nil
+	if fdsStr := os.Getenv("LISTEN_FDS"); fdsStr != "" {
+		pidStr := os.Getenv("LISTEN_PID")
+		pidOK := pidStr == ""
+		if pidStr != "" {
+			if pid, err := strconv.Atoi(pidStr); err == nil && pid == os.Getpid() {
+				pidOK = true
+			}
+		}
+		fds, err := strconv.Atoi(fdsStr)
+		_ = os.Unsetenv("LISTEN_FDS")
+		_ = os.Unsetenv("LISTEN_PID")
+		if pidOK && err == nil && fds >= 1 {
+			f := os.NewFile(3, "systemd-socket")
+			if f != nil {
+				ln, err := net.FileListener(f)
+				_ = f.Close()
+				if err == nil {
+					return ln, nil
+				}
 			}
 		}
 	}
@@ -164,8 +182,8 @@ type StatusResponse struct {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg, _ := config.Load(s.cfgPath)
-	active := systemctlCheck("is-active", ServiceUnit)
-	enabled := systemctlCheck("is-enabled", ServiceUnit)
+	active := s.serviceCheckFn("is-active", ServiceUnit)
+	enabled := s.serviceCheckFn("is-enabled", ServiceUnit)
 
 	resp := StatusResponse{
 		ServiceActive:  active,
@@ -226,7 +244,6 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodPost:
-		cur, _ := config.Load(s.cfgPath)
 		var req struct {
 			ServerURL           *string   `json:"server_url"`
 			APIKey              *string   `json:"api_key"`
@@ -239,6 +256,13 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		s.cfgMu.Lock()
+		cur, err := config.Load(s.cfgPath)
+		if err != nil {
+			s.cfgMu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		if req.ServerURL != nil {
@@ -266,11 +290,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			cur.InsecureSkipVerify = *req.InsecureSkipVerify
 		}
 		if err := config.Save(s.cfgPath, cur); err != nil {
+			s.cfgMu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.cfgMu.Unlock()
 		// Notify running daemon if active.
-		_, _ = s.httpUnix.Post("http://unix/reload", "application/json", nil)
+		if resp, err := s.httpUnix.Post("http://unix/reload", "application/json", nil); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	default:
@@ -289,7 +318,10 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 		APIKey             string `json:"api_key"`
 		InsecureSkipVerify *bool  `json:"insecure_skip_verify"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
 	url := strings.TrimSpace(req.ServerURL)
 	if url == "" {
 		url = cur.ServerURL
@@ -310,6 +342,7 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	client := immich.NewClient(url, key, insecure)
+	defer client.Close()
 	ver, user, err := client.ValidateAuth(ctx)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
@@ -350,12 +383,17 @@ func (s *Server) handleDirectories(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Discover mounted SD card media directories under /run/media/<user>/*.
-	if entries, err := os.ReadDir("/run/media/defaultuser"); err == nil {
+	mediaUser := filepath.Base(home)
+	if mediaUser == "" || mediaUser == "." || mediaUser == "/" {
+		mediaUser = "defaultuser"
+	}
+	sdRoot := filepath.Join("/run/media", mediaUser)
+	if entries, err := os.ReadDir(sdRoot); err == nil {
 		for _, ent := range entries {
 			if !ent.IsDir() {
 				continue
 			}
-			sdDCIM := filepath.Join("/run/media/defaultuser", ent.Name(), "DCIM")
+			sdDCIM := filepath.Join(sdRoot, ent.Name(), "DCIM")
 			presets = append(presets, struct{ label, path string }{
 				"SD Card (" + ent.Name() + ")/DCIM",
 				sdDCIM,
@@ -421,7 +459,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
 		return
 	}
-	if !systemctlCheck("is-active", ServiceUnit) {
+	if !s.serviceCheckFn("is-active", ServiceUnit) {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "Backup service is stopped — start it first"})
 		return
 	}
@@ -434,7 +472,8 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -443,13 +482,20 @@ func (s *Server) handleRetryFailed(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
 		return
 	}
-	if systemctlCheck("is-active", ServiceUnit) {
+	if s.serviceCheckFn("is-active", ServiceUnit) {
 		resp, err := s.httpUnix.Post("http://unix/retry-failed", "application/json", nil)
-		if err == nil {
-			defer resp.Body.Close()
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		var out map[string]any
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out)
+		_ = resp.Body.Close()
+		if out == nil {
+			out = map[string]any{"ok": true}
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
 	}
 	st, err := state.Open(filepath.Join(s.stateDir, "state.json"))
 	if err != nil {
@@ -457,7 +503,10 @@ func (s *Server) handleRetryFailed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n := st.ClearFailed()
-	_ = st.Save()
+	if err := st.Save(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": n})
 }
 
